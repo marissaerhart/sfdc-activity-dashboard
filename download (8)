@@ -1,0 +1,58 @@
+"""Database engine and session factory.
+
+Engine creation is deferred so the module imports cleanly in environments
+without a live database (CI, type-check, etc.). The engine is created on
+first call to get_engine() and cached thereafter.
+"""
+
+from collections.abc import Iterator
+from functools import lru_cache
+from typing import Any
+
+from sqlalchemy import Engine, create_engine
+from sqlalchemy.orm import Session, sessionmaker
+
+from app.config import get_settings
+
+
+@lru_cache
+def get_engine() -> Engine:
+    settings = get_settings()
+    # SQLite uses SingletonThreadPool which doesn't accept pool_size/max_overflow.
+    # Only pass those for Postgres / other server-backed databases.
+    kwargs: dict[str, Any] = {"pool_pre_ping": True}
+    if not settings.database_url.startswith("sqlite"):
+        kwargs["pool_size"] = 5
+        kwargs["max_overflow"] = 10
+    return create_engine(settings.database_url, **kwargs)
+
+
+def _session_factory() -> Any:
+    return sessionmaker(bind=get_engine(), autoflush=False, autocommit=False)
+
+
+class _LazySessionLocal:
+    """A sessionmaker that's instantiated on first use, not at import time."""
+
+    def __call__(self) -> Session:
+        if not hasattr(self, "_factory"):
+            self._factory = _session_factory()
+        return self._factory()  # type: ignore[no-any-return]
+
+
+SessionLocal = _LazySessionLocal()
+
+
+# Convenience alias for places that previously used `engine` directly.
+# Prefer get_engine() in new code.
+def engine() -> Engine:
+    return get_engine()
+
+
+def get_db() -> Iterator[Session]:
+    """FastAPI dependency for a request-scoped DB session."""
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()

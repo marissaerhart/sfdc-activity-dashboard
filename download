@@ -1,0 +1,296 @@
+"""Deterministic seed data generator.
+
+Produces ~6 months of synthetic Salesforce-shaped data with deliberate patterns:
+- Some reps are flaggable (mismatched activity vs motion)
+- Some accounts are stale (drives the at-risk-account view)
+- Win rates and cycle times vary realistically by deal type
+
+Don't refactor this to Faker — determinism matters for tests.
+"""
+
+from __future__ import annotations
+
+import random
+from datetime import date, datetime, timedelta
+from decimal import Decimal
+
+from sqlalchemy.orm import Session
+
+from app.db.models import (
+    Base,
+    DimAccount,
+    DimOpportunity,
+    DimProduct,
+    DimUser,
+    FactActivity,
+    OpportunityLineItem,
+)
+from app.db.session import SessionLocal, get_engine
+
+TEAMS = ["Enterprise East", "Enterprise West", "Mid-Market", "SMB"]
+FAMILIES = ["Platform", "Analytics", "Security", "Services"]
+DEAL_TYPES = ["New", "Expansion", "Renewal"]
+STAGES = ["Prospecting", "Qualification", "Proposal", "Negotiation", "Closed-Won"]
+CATEGORIES = ["Call", "Email", "Meeting", "Task"]
+
+FIRST_NAMES = [
+    "Alex", "Priya", "Marcus", "Jen", "Diego", "Sara", "Tom", "Mei",
+    "Raj", "Nina", "Chris", "Aisha", "Ben", "Lara", "Kai", "Sofia",
+]
+LAST_NAMES = [
+    "Chen", "Patel", "Reed", "Lopez", "Kim", "Brooks", "Walsh", "Tanaka",
+    "Singh", "Owens", "Hart", "Khan", "Vega", "Nash", "Park", "Diaz",
+]
+ACCT_PREFIXES = [
+    "Atlas", "Brava", "Cypress", "Delta", "Echo", "Forge", "Gravity",
+    "Helix", "Ironclad", "Juno", "Kestrel", "Lumen", "Meridian",
+]
+ACCT_SUFFIXES = ["Systems", "Labs", "Group", "Industries", "Networks", "Dynamics"]
+
+
+def seed_database(weeks_back: int = 26) -> None:
+    """Drop and recreate tables, then populate with deterministic data."""
+    Base.metadata.drop_all(get_engine())
+    Base.metadata.create_all(get_engine())
+    rng = random.Random(42)
+
+    with SessionLocal() as db:
+        users = _seed_users(db, rng)
+        products = _seed_products(db)
+        accounts = _seed_accounts(db, users, rng)
+        opps = _seed_opportunities(db, users, accounts, products, rng, weeks_back)
+        _seed_activities(db, users, opps, accounts, rng, weeks_back)
+        db.commit()
+        print(
+            f"Seeded {len(users)} users, {len(accounts)} accounts, "
+            f"{len(products)} products, {len(opps)} opps."
+        )
+
+
+def _seed_users(db: Session, rng: random.Random) -> list[DimUser]:
+    users = []
+    idx = 0
+    for team in TEAMS:
+        count = 4 if team.startswith("Enterprise") else 5
+        for _ in range(count):
+            first = FIRST_NAMES[idx % len(FIRST_NAMES)]
+            last = LAST_NAMES[(idx * 3) % len(LAST_NAMES)]
+            user = DimUser(
+                user_id=f"005{idx:015d}",
+                name=f"{first} {last}",
+                email=f"{first.lower()}.{last.lower()}@example.com",
+                role_name=team,
+                is_active=True,
+            )
+            db.add(user)
+            users.append(user)
+            idx += 1
+    db.flush()
+    return users
+
+
+def _seed_products(db: Session) -> list[DimProduct]:
+    products = []
+    pid = 0
+    for family in FAMILIES:
+        for variant in ("Pro", "Enterprise"):
+            product = DimProduct(
+                product_id=f"01t{pid:015d}",
+                name=f"{family} {variant}",
+                family=family,
+            )
+            db.add(product)
+            products.append(product)
+            pid += 1
+    db.flush()
+    return products
+
+
+def _seed_accounts(
+    db: Session, users: list[DimUser], rng: random.Random
+) -> list[DimAccount]:
+    accounts = []
+    aid = 0
+    for user in users:
+        if user.role_name and user.role_name.startswith("Enterprise"):
+            count = rng.randint(6, 9)
+            arr_range = (150_000, 1_050_000)
+        elif user.role_name == "Mid-Market":
+            count = rng.randint(9, 12)
+            arr_range = (40_000, 220_000)
+        else:
+            count = rng.randint(12, 16)
+            arr_range = (8_000, 48_000)
+
+        for _ in range(count):
+            name = f"{rng.choice(ACCT_PREFIXES)} {rng.choice(ACCT_SUFFIXES)}"
+            arr = Decimal(rng.randint(*arr_range))
+            account = DimAccount(
+                account_id=f"001{aid:015d}",
+                name=name,
+                owner_id=user.user_id,
+                arr=arr,
+                created_date=datetime.utcnow() - timedelta(days=rng.randint(90, 800)),
+            )
+            db.add(account)
+            accounts.append(account)
+            aid += 1
+    db.flush()
+    return accounts
+
+
+def _seed_opportunities(
+    db: Session,
+    users: list[DimUser],
+    accounts: list[DimAccount],
+    products: list[DimProduct],
+    rng: random.Random,
+    weeks_back: int,
+) -> list[DimOpportunity]:
+    accts_by_owner: dict[str, list[DimAccount]] = {}
+    for a in accounts:
+        accts_by_owner.setdefault(a.owner_id, []).append(a)
+
+    opps = []
+    oid = 0
+    today = date.today()
+
+    for user in users:
+        owner_accounts = accts_by_owner.get(user.user_id, [])
+        if not owner_accounts:
+            continue
+        opp_count = max(8, int(len(owner_accounts) * rng.uniform(1.2, 2.5)))
+
+        for _ in range(opp_count):
+            account = rng.choice(owner_accounts)
+            deal_type = rng.choices(DEAL_TYPES, weights=[3, 2, 2])[0]
+            stage_idx = rng.choices(range(len(STAGES)), weights=[3, 4, 3, 2, 2])[0]
+            stage = STAGES[stage_idx]
+            is_won = stage == "Closed-Won" and rng.random() < {
+                "New": 0.6,
+                "Expansion": 0.75,
+                "Renewal": 0.9,
+            }[deal_type]
+            is_closed = is_won or (stage == "Closed-Won")
+            days_ago = rng.randint(1, weeks_back * 7)
+            created = datetime.utcnow() - timedelta(days=days_ago)
+            cycle = {"New": (60, 150), "Expansion": (25, 70), "Renewal": (10, 35)}[deal_type]
+            close = (created + timedelta(days=rng.randint(*cycle))).date()
+            amount = Decimal(rng.randint(15_000, 280_000))
+
+            opp = DimOpportunity(
+                opportunity_id=f"006{oid:015d}",
+                name=f"{account.name} - {deal_type}",
+                owner_id=user.user_id,
+                account_id=account.account_id,
+                deal_type=deal_type,
+                stage_name=stage,
+                forecast_category="Commit" if stage_idx >= 3 else "Pipeline",
+                amount=amount,
+                close_date=close,
+                is_won=is_won,
+                is_closed=is_closed,
+                created_date=created,
+            )
+            db.add(opp)
+            opps.append(opp)
+
+            # 1-2 line items per opp
+            db.flush()
+            line_count = rng.randint(1, 2)
+            for li in range(line_count):
+                product = rng.choice(products)
+                price = amount / line_count + Decimal(rng.randint(-2000, 2000))
+                db.add(
+                    OpportunityLineItem(
+                        line_item_id=f"00k{oid:013d}{li:02d}",
+                        opportunity_id=opp.opportunity_id,
+                        product_id=product.product_id,
+                        quantity=Decimal(1),
+                        total_price=max(Decimal(1), price),
+                    )
+                )
+            oid += 1
+
+    db.flush()
+    return opps
+
+
+def _seed_activities(
+    db: Session,
+    users: list[DimUser],
+    opps: list[DimOpportunity],
+    accounts: list[DimAccount],
+    rng: random.Random,
+    weeks_back: int,
+) -> None:
+    opps_by_owner: dict[str, list[DimOpportunity]] = {}
+    for o in opps:
+        opps_by_owner.setdefault(o.owner_id, []).append(o)
+    accts_by_owner: dict[str, list[DimAccount]] = {}
+    for a in accounts:
+        accts_by_owner.setdefault(a.owner_id, []).append(a)
+
+    today = date.today()
+    fid = 0
+
+    # Build a per-rep mix to give the dashboard distinct patterns
+    rep_profiles: dict[str, dict[str, float]] = {}
+    for user in users:
+        # Most reps are balanced, but a few will be flaggable
+        if rng.random() < 0.18:
+            # Email-heavy outlier
+            profile = {"Call": 0.10, "Email": 0.65, "Meeting": 0.10, "Task": 0.15}
+        elif rng.random() < 0.18:
+            # Call-heavy outlier
+            profile = {"Call": 0.50, "Email": 0.20, "Meeting": 0.15, "Task": 0.15}
+        else:
+            profile = {"Call": 0.25, "Email": 0.40, "Meeting": 0.18, "Task": 0.17}
+        rep_profiles[user.user_id] = profile
+
+    for user in users:
+        owner_opps = opps_by_owner.get(user.user_id, [])
+        owner_accts = accts_by_owner.get(user.user_id, [])
+        profile = rep_profiles[user.user_id]
+        weekly_target = rng.randint(40, 95)
+
+        for week in range(weeks_back):
+            week_start = today - timedelta(days=(weeks_back - week) * 7)
+            week_total = max(0, int(weekly_target * rng.uniform(0.75, 1.25)))
+            for _ in range(week_total):
+                category = rng.choices(
+                    list(profile.keys()), weights=list(profile.values())
+                )[0]
+                day_offset = rng.randint(0, 6)
+                activity_date = week_start + timedelta(days=day_offset)
+                # 70% of activities tied to an opp, 30% to an account
+                if owner_opps and rng.random() < 0.7:
+                    what_id = rng.choice(owner_opps).opportunity_id
+                elif owner_accts:
+                    # Bias toward smaller accounts (they get neglected sometimes)
+                    # but ensure some larger ones get touches too
+                    acct = rng.choice(owner_accts)
+                    what_id = acct.account_id
+                else:
+                    what_id = None
+
+                db.add(
+                    FactActivity(
+                        activity_id=f"00T{fid:015d}",
+                        source_object="Event" if category == "Meeting" else "Task",
+                        owner_id=user.user_id,
+                        what_id=what_id,
+                        activity_category=category,
+                        subject=f"{category} re: deal",
+                        activity_date=activity_date,
+                        duration_seconds=600 if category == "Meeting" else None,
+                        created_date=datetime.combine(activity_date, datetime.min.time()),
+                    )
+                )
+                fid += 1
+            if fid % 5000 == 0:
+                db.flush()
+
+
+if __name__ == "__main__":
+    seed_database()

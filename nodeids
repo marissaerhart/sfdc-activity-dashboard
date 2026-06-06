@@ -1,0 +1,79 @@
+"""Daily forecast snapshot job.
+
+Salesforce Opportunity.Amount and CloseDate are mutable. To measure forecast
+accuracy, we need to snapshot these values daily. This module is a good first
+task for Claude Code — extend the TODO sections.
+
+Run via cron or apscheduler. See app/main.py for the scheduler hookup.
+"""
+
+from __future__ import annotations
+
+import logging
+from datetime import date
+
+from simple_salesforce import Salesforce
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.db.models import DimOpportunity, ForecastSnapshot
+from app.db.session import SessionLocal
+from app.ingestion.salesforce_pull import _connect, _parse_date
+
+logger = logging.getLogger(__name__)
+
+
+def take_snapshot(db: Session, sf: Salesforce | None = None) -> int:
+    """Capture today's snapshot of all open opps with a CloseDate this quarter or beyond.
+
+    TODO (Claude Code): currently snapshots from the local DimOpportunity table.
+    For production, query Salesforce directly so the snapshot reflects whatever
+    was true in Salesforce at the moment the job runs, not whatever was last
+    synced. Once that's done, the FastAPI scheduler should call this nightly.
+    """
+    snapshot_date = date.today()
+
+    opps = db.scalars(
+        select(DimOpportunity).where(DimOpportunity.is_closed.is_(False))
+    ).all()
+
+    count = 0
+    for opp in opps:
+        snapshot = ForecastSnapshot(
+            opportunity_id=opp.opportunity_id,
+            snapshot_date=snapshot_date,
+            amount=opp.amount,
+            close_date=opp.close_date,
+            forecast_category=opp.forecast_category,
+            stage_name=opp.stage_name,
+        )
+        db.add(snapshot)
+        count += 1
+    db.commit()
+    logger.info("Captured %s forecast snapshots for %s", count, snapshot_date)
+    return count
+
+
+# TODO (Claude Code): implement using OpportunityHistory and OpportunityFieldHistory
+# Skeleton:
+def backfill_snapshots_from_history(db: Session, sf: Salesforce, since: date) -> int:
+    """Use OpportunityFieldHistory to reconstruct historical snapshots.
+
+    Run once per org to backfill snapshots before the daily job started.
+    """
+    # since_iso = f"{since.isoformat()}T00:00:00Z"
+    # q = f"""
+    #     SELECT OpportunityId, Field, OldValue, NewValue, CreatedDate
+    #     FROM OpportunityFieldHistory
+    #     WHERE Field IN ('Amount', 'CloseDate', 'ForecastCategoryName')
+    #       AND CreatedDate >= {since_iso}
+    # """
+    # records = sf.query_all(q)["records"]
+    # ...
+    raise NotImplementedError("Backfill from history is a Claude Code task")
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level="INFO")
+    with SessionLocal() as db:
+        take_snapshot(db)

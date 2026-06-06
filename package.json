@@ -1,0 +1,30 @@
+import { useSearchParams } from "react-router-dom";
+import type { FilterParams } from "./api";
+
+/**
+ * Filter state lives in URL search params, not React state.
+ * This makes dashboards shareable by URL and gives back-button navigation.
+ */
+export function useFilters(): [FilterParams, (next: Partial<FilterParams>) => void] {
+  const [params, setParams] = useSearchParams();
+
+  const filters: FilterParams = {
+    team: params.get("team") || undefined,
+    rep_id: params.get("rep_id") || undefined,
+    days: params.get("days") ? Number(params.get("days")) : 90,
+    activity_type: (params.get("activity_type") as FilterParams["activity_type"]) || undefined,
+    family: params.get("family") || undefined,
+    deal_type: (params.get("deal_type") as FilterParams["deal_type"]) || undefined,
+  };
+
+  function update(next: Partial<FilterParams>) {
+    const merged = { ...filters, ...next };
+    const newParams = new URLSearchParams();
+    Object.entries(merged).forEach(([k, v]) => {
+      if (v !== undefined && v !== null && v !== "") newParams.set(k, String(v));
+    });
+    setParams(newParams, { replace: false });
+  }
+
+  return [filters, update];
+}

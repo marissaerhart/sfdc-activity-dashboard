@@ -1,0 +1,27 @@
+"""Seed the database only if it's empty.
+
+Runs on every deploy via the Render startCommand. Safe to invoke repeatedly
+because it short-circuits when data already exists.
+
+To force a re-seed, drop the tables in the Neon console and redeploy.
+"""
+
+from sqlalchemy import select
+
+from app.db.models import DimUser
+from app.db.session import SessionLocal
+from app.ingestion.seed import seed_database
+
+
+def main() -> None:
+    with SessionLocal() as db:
+        existing = db.scalar(select(DimUser).limit(1))
+        if existing is not None:
+            print("Database already seeded, skipping.")
+            return
+    print("Database is empty, seeding...")
+    seed_database()
+
+
+if __name__ == "__main__":
+    main()

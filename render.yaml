@@ -1,0 +1,103 @@
+# Deploy guide
+
+This walks you through getting the dashboard live on the internet. End state: a Netlify URL anyone with the link can open.
+
+**Time required:** 30-45 minutes the first time. All four services have free tiers — no credit card needed to start.
+
+**Order matters.** Database first (so we have a connection string), then backend (which needs that string), then frontend (which needs the backend URL).
+
+---
+
+## Step 1 — Put the code on GitHub (5 min)
+
+1. Go to https://github.com and create an account if you don't have one
+2. Click the **+** in the top-right → **New repository**
+3. Name it `sfdc-activity-dashboard`. Leave it public (or private — doesn't matter for this guide). Don't tick "Add a README." Click **Create repository**
+4. GitHub shows a page with commands. Ignore those. Instead, scroll down and click **uploading an existing file** (it's a link in the middle of the page)
+5. Drag the entire unzipped `sfdc-activity-dashboard` folder onto the upload area. Wait for it to finish — there are a lot of files. Click **Commit changes** at the bottom
+
+You should now see your code on GitHub.
+
+---
+
+## Step 2 — Create the database on Neon (5 min)
+
+1. Go to https://neon.tech and sign up (you can use your GitHub account)
+2. After signup it'll auto-create a project. Name it `sfdc-activity` or whatever. Region: pick the one nearest you
+3. On the project dashboard, find the **Connection string** box. It looks like:
+   ```
+   postgresql://username:password@ep-xxx.us-east-1.aws.neon.tech/neondb?sslmode=require
+   ```
+4. **Copy that whole string and paste it somewhere temporary** — Notes, a text editor, anywhere you can find it again. You'll need it in the next step
+5. One small change: the backend uses `psycopg` v3, which wants the URL prefixed with `postgresql+psycopg://` instead of `postgresql://`. Edit your saved string so it starts with `postgresql+psycopg://`
+
+That's all you need from Neon.
+
+---
+
+## Step 3 — Deploy the backend on Render (10 min)
+
+1. Go to https://render.com and sign up with your GitHub account
+2. Click **New +** in the top-right → **Blueprint**
+3. Connect your GitHub account if prompted, then pick the `sfdc-activity-dashboard` repo
+4. Render finds the `render.yaml` in the repo and shows what it'll create: one web service called `sfdc-activity-api`. Click **Apply**
+5. Render starts building. While it does, click on the `sfdc-activity-api` service, then **Environment** in the left sidebar
+6. Add these two environment variables (click **Add Environment Variable** for each):
+   - **Key:** `DATABASE_URL` — **Value:** the connection string you saved from Neon
+   - **Key:** `CORS_ORIGINS` — **Value:** `*` (we'll tighten this after the frontend is up)
+7. Click **Save Changes**. Render will restart the service with the new variables
+8. Wait for the build to finish — it takes 3-5 minutes the first time. You'll see "Live" with a green dot when ready
+9. At the top of the service page is your backend URL, something like `https://sfdc-activity-api.onrender.com`. **Copy this URL** — you need it in step 4
+10. Verify it works: open `<your-url>/health` in your browser. Should say `{"status":"ok"}`. If you also visit `<your-url>/api/kpis?days=90` you should see real numbers (the seed data ran on first boot)
+
+---
+
+## Step 4 — Deploy the frontend on Netlify (5 min)
+
+1. Go to https://netlify.com and sign up with your GitHub account
+2. Click **Add new site** → **Import an existing project** → **Deploy with GitHub**
+3. Find and pick your `sfdc-activity-dashboard` repo
+4. Netlify reads `netlify.toml` and pre-fills the build settings. Don't change them
+5. Before clicking deploy, scroll down to **Environment variables**. Add:
+   - **Key:** `VITE_API_URL` — **Value:** the Render backend URL from step 3 (e.g. `https://sfdc-activity-api.onrender.com`)
+6. Click **Deploy site**. Netlify builds for 2-3 minutes
+7. When it's done you'll get a URL like `https://random-words-123abc.netlify.app`. **Open it.** Dashboard should load with data
+
+---
+
+## Step 5 — Lock down CORS (2 min)
+
+You set `CORS_ORIGINS = *` in step 3, which means any website can call your backend. Fine for getting started, sloppy for keeping it that way.
+
+1. Back in Render → your service → **Environment**
+2. Edit `CORS_ORIGINS` and replace `*` with your Netlify URL (e.g. `https://random-words-123abc.netlify.app`)
+3. Save. Render restarts the service. Your site keeps working, but other sites can't hit your API anymore
+
+---
+
+## Troubleshooting
+
+**The dashboard loads but charts are empty.** The frontend can't talk to the backend. Open your browser's developer tools (F12 → Network tab) and reload. Look at the failing requests:
+- 404 errors → `VITE_API_URL` is wrong or missing. Check Netlify env vars
+- CORS errors → `CORS_ORIGINS` doesn't include your Netlify URL. Check Render env vars
+- 500 errors → Backend is broken. Check the Render logs
+
+**Render says "build failed."** Click into the service → **Logs**. The actual error will be near the bottom. Most common: a typo in `DATABASE_URL`, or you forgot to change `postgresql://` to `postgresql+psycopg://`.
+
+**Render service is "live" but the first request hangs for 30 seconds.** Free tier sleeps after 15 minutes of inactivity. First request after sleep wakes it up slowly. Subsequent requests are fast. This is normal — upgrade to a paid tier ($7/month) if it annoys you.
+
+**Neon shows "compute time exceeded."** The free tier has limits. Either upgrade or accept that the database goes to sleep occasionally (same behavior as Render — first query after sleep is slow).
+
+**I want to change something in the code.** Edit it locally, push to GitHub. Netlify and Render both auto-deploy on push. Database stays as-is unless you drop tables manually in Neon.
+
+---
+
+## What it costs
+
+Everything above runs on free tiers indefinitely if usage is light. Realistic cost if you actually use it daily and want it to feel snappy:
+
+- **Neon Launch:** $19/mo (faster cold starts, more storage)
+- **Render Starter:** $7/mo per service (no sleep, faster builds)
+- **Netlify:** stays free unless you have huge traffic
+
+So about $25-30/month for a non-toy production setup. Or stay on free tiers and tolerate the cold starts.
